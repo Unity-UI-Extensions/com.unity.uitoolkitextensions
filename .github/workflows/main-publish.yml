@@ -11,9 +11,13 @@ name: Publish main branch and increment version
 #
 # All commits and tags are pushed by the ui-extensions-bot GitHub App using the org secrets
 # RELEASE_APP_CLIENT_ID and RELEASE_APP_PRIVATE_KEY. No personal access token is involved.
+#
+# pull_request_target runs this file from main with the repository secrets, even when the merged
+# pull request came from a fork. That is safe here because no job checks out or runs the pull
+# request's code. Every checkout reads main or development after the merge.
 
 on:
-  pull_request:
+  pull_request_target:
     types:
       - closed
     branches:
