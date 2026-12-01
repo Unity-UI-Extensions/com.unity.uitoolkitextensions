@@ -65,7 +65,32 @@ jobs:
           TARGET_BRANCH: ${{ inputs.target-branch }}
           SOURCE_BRANCH: ${{ inputs.source-branch }}
         run: |
+          set -euo pipefail
           git fetch origin "$SOURCE_BRANCH"
-          git merge --no-edit -m "Refresh $TARGET_BRANCH from $SOURCE_BRANCH [skip ci]" FETCH_HEAD
+          if ! git merge --no-edit -m "Refresh $TARGET_BRANCH from $SOURCE_BRANCH [skip ci]" FETCH_HEAD; then
+            conflicts=$(git diff --name-only --diff-filter=U)
+            # A release bumps the version on the source branch while the target branch may have bumped
+            # its pre-release number. That conflict is safe to resolve when the source branch changed
+            # nothing else in package.json: keep the target file with the source version. The caller
+            # bumps the version on the target branch next.
+            version_only=false
+            if [ "$conflicts" = "package.json" ]; then
+              base=$(git show :1:package.json | jq -S 'del(.version)')
+              source=$(git show :3:package.json | jq -S 'del(.version)')
+              if [ "$base" = "$source" ]; then version_only=true; fi
+            fi
+            if [ "$version_only" = "true" ]; then
+              version=$(git show :3:package.json | jq -r .version)
+              echo "Only the version line conflicts in package.json. Keeping $TARGET_BRANCH's package.json at version $version."
+              git checkout --ours package.json
+              sed -i -E "0,/\"version\"[[:space:]]*:[[:space:]]*\"[^\"]*\"/s//\"version\": \"$version\"/" package.json
+              git add package.json
+              git commit --no-edit
+            else
+              echo "::error::Merging $SOURCE_BRANCH into $TARGET_BRANCH conflicts in: $conflicts. Merge it by hand, then rerun."
+              git merge --abort
+              exit 1
+            fi
+          fi
           git push origin "HEAD:$TARGET_BRANCH"
           echo "Branch $TARGET_BRANCH updated with changes from $SOURCE_BRANCH"

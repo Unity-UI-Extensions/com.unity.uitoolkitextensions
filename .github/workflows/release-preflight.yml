@@ -16,6 +16,8 @@ permissions:
 jobs:
   validate-release-app:
     name: Validate release App and version
+    # Pull requests from forks get no secrets, so the App check cannot run for them
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
