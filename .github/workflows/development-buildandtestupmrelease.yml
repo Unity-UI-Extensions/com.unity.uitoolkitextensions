@@ -1,15 +1,21 @@
 name: Build and test UPM package
 
-# Opens the package in a new Unity project on Linux, Windows and macOS. It does this for every Unity
-# stream from the package minimum up to the newest alpha. Each job compiles the package for the
-# runner's desktop player and for one other platform. It then runs the package tests, if there are any.
+# Opens the package in a new Unity project and compiles it for the runner's desktop player and for
+# one other platform. It then runs the package tests, if there are any.
+#
+# The package has no platform-specific code, only Unity version checks. So Linux, the fastest
+# runner, tests every Unity stream from the package minimum up to the newest alpha. Windows and
+# macOS test only the oldest and newest stable streams. A manual run with "full-sweep" ticked tests
+# every stream on all three, for release checks and new Unity versions.
+#
+# macOS is best effort, because GitHub often has no free macOS runner. A macOS job that never gets a
+# runner is a warning and the run can still pass. A macOS job that starts and then fails does fail it.
 #
 # Unity streams to test are listed in UNITY_STREAMS in the Plan job. Streams older than the "unity"
 # field in package.json are skipped, so raising the package minimum needs no change here.
 # unity-setup resolves "6000.6.x" to the newest release in that stream, so the list only changes
-# when Unity opens or retires a stream.
-# "channels: f,b,a" lets a stream with no stable release yet use its newest beta or alpha. Once Unity
-# ships a stable release in that stream, it is used instead with no change here.
+# when Unity opens or retires a stream, or a beta stream ships (see PRERELEASE_STREAMS).
+# "channels: f,b,a" lets a stream with no stable release yet use its newest beta or alpha.
 #
 # Pull requests from forks: GitHub does not give secrets to these runs, so Unity cannot be licensed.
 # The Unity jobs are skipped and the result job warns. After reviewing the change, a maintainer can
@@ -17,13 +23,15 @@ name: Build and test UPM package
 # the pull request as the "Unity build (maintainer run)" status.
 #
 # Branch protection should require the "Unity build result" check. Its name stays the same when
-# the Unity versions in the matrix change.
+# the Unity versions in the matrix change. When it fails, its summary lists each job that did not
+# pass and why.
 
 on:
   pull_request:
   schedule:
-    # Weekly run on development, to catch breaks from new Unity releases between pull requests
-    - cron: '0 5 * * 1'
+    # Weekly run on development, to catch breaks from new Unity releases between pull requests.
+    # One hour after the uGUI package's run, so the two do not sign in to Unity at the same time.
+    - cron: '0 6 * * 1'
   workflow_dispatch:
     inputs:
       pull-request:
@@ -31,6 +39,11 @@ on:
         required: false
         type: string
         default: ''
+      full-sweep:
+        description: Test every Unity version on Windows and macOS too, not only on Linux. This uses many macOS runners, so keep it for release checks and new Unity versions.
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || inputs.pull-request || github.ref }}
@@ -50,7 +63,7 @@ jobs:
       run-unity: ${{ steps.plan.outputs.run-unity }}
       ref: ${{ steps.plan.outputs.ref }}
       pr-number: ${{ steps.plan.outputs.pr-number }}
-      unity-versions: ${{ steps.streams.outputs.unity-versions }}
+      matrix: ${{ steps.streams.outputs.matrix }}
     steps:
       - name: Decide what to test
         id: plan
@@ -105,11 +118,25 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
-      - name: Pick Unity streams
+      - name: Pick Unity versions and platforms
         id: streams
         shell: bash
         env:
           RUN_UNITY: ${{ steps.plan.outputs.run-unity }}
+          FULL_SWEEP: ${{ inputs.full-sweep == true }}
+          # The packages have no platform-specific code, only Unity version checks. So Linux, the fastest
+          # runner, tests every stream. Windows and macOS test the oldest and newest stable streams.
+          # A full sweep tests every stream on every platform.
+          PLATFORMS: >-
+            [
+              {"os": "ubuntu-latest", "every-stream": true, "build-targets": "StandaloneLinux64, WebGL", "desktop-target": "StandaloneLinux64", "extra-target": "WebGL"},
+              {"os": "windows-latest", "every-stream": false, "build-targets": "StandaloneWindows64, Android", "desktop-target": "StandaloneWindows64", "extra-target": "Android"},
+              {"os": "macos-latest", "every-stream": false, "build-targets": "StandaloneOSX, iOS", "desktop-target": "StandaloneOSX", "extra-target": "iOS"}
+            ]
+          # Beta and alpha streams. Move a stream out of this list when Unity ships a stable release in it.
+          PRERELEASE_STREAMS: '["6000.7.x", "7000.0.x"]'
+          # Failures in these streams show as warnings and do not fail the run.
+          NON_BLOCKING_STREAMS: '["7000.0.x"]'
           # Every Unity stream to test, oldest first. unity-setup resolves each one to its newest release.
           # 6000.7 is in beta and 7000.0 is in alpha. Streams older than the "unity" field in package.json are dropped.
           UNITY_STREAMS: >-
@@ -120,13 +147,50 @@ jobs:
           if [ "$RUN_UNITY" = "true" ]; then
             floor=$(jq -r '.unity // "6000.0"' package.json)
           fi
-          versions=$(jq -cn --arg floor "$floor" --argjson all "$UNITY_STREAMS" '($floor | split(".")[0:2] | map(tonumber)) as $min | $all | map(select((split(".")[0:2] | map(tonumber)) >= $min))')
-          if [ "$versions" = "[]" ]; then
+
+          matrix=$(jq -cn \
+            --arg floor "$floor" \
+            --argjson full "$FULL_SWEEP" \
+            --argjson all "$UNITY_STREAMS" \
+            --argjson pre "$PRERELEASE_STREAMS" \
+            --argjson nonblocking "$NON_BLOCKING_STREAMS" \
+            --argjson platforms "$PLATFORMS" '
+            def minor: split(".")[0:2] | map(tonumber);
+            ($floor | minor) as $min
+            | ($all | map(select(minor >= $min))) as $streams
+            | ($streams - $pre) as $stable
+            | (if ($stable | length) < 2 then $stable else [$stable[0], $stable[-1]] end) as $spot
+            | {include: [
+                $platforms[] as $p
+                | (if $full or $p["every-stream"] then $streams else $spot end)[] as $v
+                | {
+                    os: $p.os,
+                    "unity-version": $v,
+                    "build-targets": $p["build-targets"],
+                    "desktop-target": $p["desktop-target"],
+                    "extra-target": $p["extra-target"],
+                    "allow-failure": any($nonblocking[]; . == $v)
+                  }
+              ]}')
+
+          count=$(jq '.include | length' <<< "$matrix")
+          if [ "$count" = "0" ]; then
             echo "::error::No stream in UNITY_STREAMS is at or above the package minimum, Unity $floor. Add newer streams."
             exit 1
           fi
-          echo "Package minimum is Unity $floor. Testing $versions"
-          echo "unity-versions=$versions" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Unity test plan"
+            echo
+            echo "Package minimum: Unity $floor. Full sweep: $FULL_SWEEP. Jobs: $count."
+            echo
+            echo "| Runner | Unity streams |"
+            echo "| --- | --- |"
+            jq -r '.include | group_by(.os)[] | "| \(.[0].os) | \(map(."unity-version") | join(", ")) |"' <<< "$matrix"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Package minimum is Unity $floor. Full sweep: $FULL_SWEEP. $count jobs."
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   build:
     name: Unity ${{ matrix.unity-version }} on ${{ matrix.os }}
@@ -134,41 +198,85 @@ jobs:
     if: needs.plan.outputs.run-unity == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
-    # Alpha legs are an early warning. They show a failure but do not fail the run.
-    continue-on-error: ${{ matrix.allow-failure == true }}
+    # Alpha and macOS jobs do not fail the run by themselves. The result job then decides: an alpha
+    # failure is a warning, a macOS job with no runner is a warning, and a macOS job that starts and
+    # fails is a failure.
+    continue-on-error: ${{ matrix.allow-failure == true || startsWith(matrix.os, 'macos') }}
     strategy:
       fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        unity-version: ${{ fromJSON(needs.plan.outputs.unity-versions) }}
-        include:
-          - os: ubuntu-latest
-            build-targets: StandaloneLinux64, WebGL
-            desktop-target: StandaloneLinux64
-            extra-target: WebGL
-          - os: windows-latest
-            build-targets: StandaloneWindows64, Android
-            desktop-target: StandaloneWindows64
-            extra-target: Android
-          - os: macos-latest
-            build-targets: StandaloneOSX, iOS
-            desktop-target: StandaloneOSX
-            extra-target: iOS
-          - unity-version: '7000.0.x'
-            allow-failure: true
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - name: Install Unity
         uses: buildalon/unity-setup@v3
         id: unity-setup
+        # Unity downloads sometimes fail part way, so the next step tries once more.
+        continue-on-error: true
         with:
           version-file: None
           unity-version: ${{ matrix.unity-version }}
           build-targets: ${{ matrix.build-targets }}
           channels: f,b,a
 
+      - name: Retry Unity install
+        uses: buildalon/unity-setup@v3
+        id: unity-setup-retry
+        if: steps.unity-setup.outcome == 'failure'
+        with:
+          version-file: None
+          unity-version: ${{ matrix.unity-version }}
+          build-targets: ${{ matrix.build-targets }}
+          channels: f,b,a
+
+      - name: Find Unity editor
+        id: editor
+        shell: bash
+        env:
+          FIRST_TRY: ${{ steps.unity-setup.outputs.unity-editor-path }}
+          RETRY: ${{ steps.unity-setup-retry.outputs.unity-editor-path }}
+        run: |
+          path="${RETRY:-$FIRST_TRY}"
+          if [ -z "$path" ]; then
+            echo "::error::unity-setup did not report an editor path"
+            exit 1
+          fi
+          echo "path=$path" >> "$GITHUB_OUTPUT"
+
+      # Every job signs in to the same Unity account, and both package repos share it. Unity refuses
+      # sign-ins when too many arrive close together ("sign-in rate limit reached"). So a failed
+      # activation waits for the limit to clear and tries again, up to three times in all.
       - name: Activate Unity licence
-        uses: buildalon/activate-unity-license@v3
+        id: licence
         if: runner.environment == 'github-hosted'
+        continue-on-error: true
+        uses: buildalon/activate-unity-license@v3
+        with:
+          license: personal
+          username: ${{ secrets.UNITY_USER }}
+          password: ${{ secrets.UNITY_ACC }}
+
+      - name: Wait, then retry Unity licence
+        if: steps.licence.outcome == 'failure'
+        shell: bash
+        run: sleep 90
+
+      - name: Activate Unity licence, second try
+        id: licence-2
+        if: steps.licence.outcome == 'failure'
+        continue-on-error: true
+        uses: buildalon/activate-unity-license@v3
+        with:
+          license: personal
+          username: ${{ secrets.UNITY_USER }}
+          password: ${{ secrets.UNITY_ACC }}
+
+      - name: Wait longer, then retry Unity licence
+        if: steps.licence-2.outcome == 'failure'
+        shell: bash
+        run: sleep 180
+
+      - name: Activate Unity licence, last try
+        if: steps.licence-2.outcome == 'failure'
+        uses: buildalon/activate-unity-license@v3
         with:
           license: personal
           username: ${{ secrets.UNITY_USER }}
@@ -192,7 +300,7 @@ jobs:
         shell: pwsh
         env:
           PROJECT_PATH: ${{ steps.create-unity-project.outputs.project-path }}
-          EDITOR_PATH: ${{ steps.unity-setup.outputs.unity-editor-path }}
+          EDITOR_PATH: ${{ steps.editor.outputs.path }}
         run: |
           $packageDir = Join-Path $env:PROJECT_PATH 'Packages/upm'
           $manifestPath = Join-Path $env:PROJECT_PATH 'Packages/manifest.json'
@@ -252,7 +360,7 @@ jobs:
         id: compile-desktop
         uses: buildalon/unity-action@v4
         with:
-          editor-path: ${{ steps.unity-setup.outputs.unity-editor-path }}
+          editor-path: ${{ steps.editor.outputs.path }}
           project-path: ${{ steps.create-unity-project.outputs.project-path }}
           build-target: ${{ matrix.desktop-target }}
           log-name: Compile-${{ matrix.desktop-target }}
@@ -262,7 +370,7 @@ jobs:
         if: steps.package.outputs.editmode == 'true'
         uses: buildalon/unity-action@v4
         with:
-          editor-path: ${{ steps.unity-setup.outputs.unity-editor-path }}
+          editor-path: ${{ steps.editor.outputs.path }}
           project-path: ${{ steps.create-unity-project.outputs.project-path }}
           build-target: ${{ matrix.desktop-target }}
           log-name: Tests-EditMode
@@ -272,7 +380,7 @@ jobs:
         if: ${{ !cancelled() && steps.compile-desktop.outcome == 'success' && steps.package.outputs.playmode == 'true' }}
         uses: buildalon/unity-action@v4
         with:
-          editor-path: ${{ steps.unity-setup.outputs.unity-editor-path }}
+          editor-path: ${{ steps.editor.outputs.path }}
           project-path: ${{ steps.create-unity-project.outputs.project-path }}
           build-target: ${{ matrix.desktop-target }}
           log-name: Tests-PlayMode
@@ -282,7 +390,7 @@ jobs:
         if: ${{ !cancelled() && steps.compile-desktop.outcome == 'success' }}
         uses: buildalon/unity-action@v4
         with:
-          editor-path: ${{ steps.unity-setup.outputs.unity-editor-path }}
+          editor-path: ${{ steps.editor.outputs.path }}
           project-path: ${{ steps.create-unity-project.outputs.project-path }}
           build-target: ${{ matrix.extra-target }}
           log-name: Compile-${{ matrix.extra-target }}
@@ -309,6 +417,27 @@ jobs:
             }
           }
 
+      - name: Collect Unity installer logs
+        if: ${{ !cancelled() && steps.unity-setup.outcome == 'failure' }}
+        shell: pwsh
+        run: |
+          # The console output of a failed install leaves out the cause. The Unity CLI writes it to cli-log.json.
+          $dest = Join-Path $env:GITHUB_WORKSPACE 'InstallerLogs'
+          $sources = @(
+            (Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'UnityHub/logs'),
+            (Join-Path $HOME 'Library/Application Support/UnityHub/logs'),
+            (Join-Path $HOME '.config/UnityHub/logs')
+          ) | Select-Object -Unique
+          $i = 0
+          foreach ($source in $sources) {
+            if (Test-Path $source) {
+              $i++
+              Copy-Item $source (Join-Path $dest "logs-$i") -Recurse -Force
+              Write-Host "Copied $source"
+            }
+          }
+          if ($i -eq 0) { Write-Host 'No Unity installer logs found' }
+
       - name: Upload logs and test results
         if: always()
         uses: actions/upload-artifact@v7
@@ -317,6 +446,7 @@ jobs:
           path: |
             ${{ steps.create-unity-project.outputs.project-path }}/Builds/Logs
             ${{ github.workspace }}/TestResults
+            ${{ github.workspace }}/InstallerLogs
           if-no-files-found: ignore
           retention-days: 14
 
@@ -326,6 +456,7 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       statuses: write
     steps:
       - name: Report result
@@ -335,6 +466,7 @@ jobs:
           PLAN_RESULT: ${{ needs.plan.result }}
           BUILD_RESULT: ${{ needs.build.result }}
           RUN_UNITY: ${{ needs.plan.outputs.run-unity }}
+          MATRIX: ${{ needs.plan.outputs.matrix }}
           PR_NUMBER: ${{ needs.plan.outputs.pr-number }}
           PR_SHA: ${{ needs.plan.outputs.ref }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -347,12 +479,65 @@ jobs:
             echo "::warning title=Not tested in Unity::Unity builds were skipped for this pull request from a fork. A maintainer must run them by hand."
             echo "Unity builds were skipped. This pull request comes from a fork, so a maintainer must run them by hand." >> "$GITHUB_STEP_SUMMARY"
             exit 0
-          elif [ "$BUILD_RESULT" = "success" ]; then
-            state=success
-            message="All required Unity builds passed"
           else
-            state=failure
-            message="Unity builds result: $BUILD_RESULT"
+            # Name every Unity job that did not pass, and why. Each one is one of:
+            #   blocking:     fails the run
+            #   non-blocking: a stream in NON_BLOCKING_STREAMS, such as the alpha
+            #   no-mac:       a macOS job that never got a runner. GitHub often has no free macOS
+            #                 runner, so macOS is best effort. A macOS job that starts and then
+            #                 fails is still blocking.
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" > jobs.json
+            jq -r --argjson matrix "$MATRIX" '
+              def laststep(f): [.steps[]? | select(f) | .name | select(startswith("Post ") | not)] | last // "an unknown step";
+              def jobname: "Unity \(."unity-version") on \(.os)";
+              ($matrix.include | map(select(."allow-failure") | jobname)) as $nonblocking
+              | ($matrix.include | map(select(.os | startswith("macos")) | jobname)) as $mac
+              | .jobs[]
+              | select(.name | test("^Unity .+ on "))
+              | select(.conclusion != null and .conclusion != "success" and .conclusion != "skipped")
+              | (.conclusion == "cancelled" and ((.steps // []) | length) == 0) as $nostart
+              | (if $nostart then
+                   "never started, because GitHub had no free runner."
+                 elif .conclusion == "cancelled" then
+                   "was cancelled during \"\(laststep(.conclusion == "cancelled" or .status == "in_progress"))\"."
+                 else
+                   "failed at \"\(laststep(.conclusion == "failure"))\"."
+                 end) as $why
+              | .name as $name
+              | (if any($nonblocking[]; . == $name) then "non-blocking"
+                 elif $nostart and any($mac[]; . == $name) then "no-mac"
+                 else "blocking" end) as $kind
+              | [$kind, $name, $why]
+              | @tsv' jobs.json > problems.tsv
+
+            if [ -s problems.tsv ]; then
+              echo "#### Unity jobs that did not pass" >> "$GITHUB_STEP_SUMMARY"
+              while IFS=$'\t' read -r kind name why; do
+                case "$kind" in
+                  blocking) level=error; note="" ;;
+                  non-blocking) level=warning; note=" This stream is non-blocking." ;;
+                  no-mac) level=warning; note=" macOS is best effort, so this does not fail the run." ;;
+                esac
+                echo "::$level title=$name::$name $why$note"
+                echo "- $name $why$note" >> "$GITHUB_STEP_SUMMARY"
+              done < problems.tsv
+            fi
+
+            blocking=$(grep -c '^blocking' problems.tsv || true)
+            untested_mac=$(grep -c '^no-mac' problems.tsv || true)
+            if [ "$blocking" -gt 0 ]; then
+              state=failure
+              message="$blocking required Unity jobs did not pass. See the run summary."
+            elif [ "$BUILD_RESULT" != "success" ] && [ ! -s problems.tsv ]; then
+              state=failure
+              message="Unity builds ended as $BUILD_RESULT, but no failed job was found. See the run."
+            else
+              state=success
+              message="All required Unity builds passed"
+              if [ "$untested_mac" -gt 0 ]; then
+                message="$message. $untested_mac macOS jobs got no runner and were not tested."
+              fi
+            fi
           fi
 
           echo "$message"
